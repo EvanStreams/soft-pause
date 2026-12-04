@@ -38,8 +38,14 @@ const THREAD_MESSAGE =
 const FIRST_POST_MESSAGE =
   "Remember, you get 2 replies per day and 3 total. Messages over the limit will disappear.";
 
-// Message subtypes that carry user-authored replies and must be counted.
-const COUNTED_SUBTYPES = new Set(["thread_broadcast", "file_share", "me_message"]);
+// Message subtypes that carry authored replies and must be counted. Streamed
+// messages (chat.startStream, including plan and task blocks) arrive as bot_message.
+const COUNTED_SUBTYPES = new Set([
+  "thread_broadcast",
+  "file_share",
+  "me_message",
+  "bot_message",
+]);
 
 const receiver = new SocketModeReceiver({
   appToken: process.env.SLACK_APP_TOKEN!,
