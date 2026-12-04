@@ -181,10 +181,16 @@ app.view("soft_pause_compose", async ({ ack, body, view, client }) => {
 });
 
 app.event("message", async ({ event, client }) => {
-  const msg = event as any;
+  let msg = event as any;
+
+  // A streamed message may first reach us as an update rather than a new
+  // message; count it here too. claimMessage keeps it from counting twice.
+  if (msg.subtype === "message_changed" && msg.message?.streaming_state) {
+    msg = { ...msg.message, channel: msg.channel };
+  }
 
   if (msg.subtype && !COUNTED_SUBTYPES.has(msg.subtype)) return;
-  if (!msg.thread_ts || !msg.ts) return;
+  if (!msg.thread_ts || !msg.ts || msg.ts === msg.thread_ts) return;
   // Skip this app's own posts (the rules notice); other bots are limited like users.
   if (msg.bot_id && msg.bot_id === ownBotId) return;
   if (!isTrackedThread(msg.thread_ts, msg.channel)) return;
