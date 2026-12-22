@@ -1,3 +1,4 @@
+import { CLASSIC_POLICY, validateReplyPolicy, type ReplyPolicy } from "./reply-policy.js";
 import Database from "better-sqlite3";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -44,17 +45,33 @@ db.exec(`
   )
 `);
 
-export function trackThread(threadTs: string, channelId: string, creatorId: string) {
+// ALTER defaults preserve the rules on threads created before per-thread policies.
+db.transaction(() => {
+  const columns = db.pragma("table_info(threads)") as { name: string }[];
+  for (const [name, definition] of [
+    ["max_replies", "INTEGER NOT NULL DEFAULT 2"],
+    ["window_minutes", "INTEGER DEFAULT NULL"],
+    ["total_limit", "INTEGER DEFAULT 3"],
+  ]) {
+    if (!columns.some(column => column.name === name))
+      db.exec(`ALTER TABLE threads ADD COLUMN ${name} ${definition}`);
+  }
+}).immediate();
+
+export function trackThread(threadTs: string, channelId: string, creatorId: string, policy: ReplyPolicy = CLASSIC_POLICY) {
+  validateReplyPolicy(policy);
   db.prepare(
-    "INSERT OR IGNORE INTO threads (thread_ts, channel_id, creator_id) VALUES (?, ?, ?)"
-  ).run(threadTs, channelId, creatorId);
+    `INSERT OR IGNORE INTO threads (thread_ts, channel_id, creator_id, max_replies, window_minutes, total_limit)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(threadTs, channelId, creatorId, policy.maxReplies, policy.windowMinutes, policy.totalLimit);
 }
 
-export function isTrackedThread(threadTs: string, channelId: string): boolean {
+export function getThreadPolicy(threadTs: string, channelId: string): ReplyPolicy | null {
   const row = db.prepare(
-    "SELECT 1 FROM threads WHERE thread_ts = ? AND channel_id = ?"
-  ).get(threadTs, channelId);
-  return row !== undefined;
+    `SELECT max_replies AS maxReplies, window_minutes AS windowMinutes, total_limit AS totalLimit
+     FROM threads WHERE thread_ts = ? AND channel_id = ?`
+  ).get(threadTs, channelId) as ReplyPolicy | undefined;
+  return row ?? null;
 }
 
 // Returns false if this message was already handled (Slack can redeliver events).
@@ -65,10 +82,10 @@ export function claimMessage(channelId: string, messageTs: string): boolean {
   return result.changes > 0;
 }
 
-export function recordPost(threadTs: string, channelId: string, userId: string) {
+export function recordPost(threadTs: string, channelId: string, userId: string, now = new Date()) {
   db.prepare(
-    "INSERT INTO posts (thread_ts, channel_id, user_id) VALUES (?, ?, ?)"
-  ).run(threadTs, channelId, userId);
+    "INSERT INTO posts (thread_ts, channel_id, user_id, posted_at) VALUES (?, ?, ?, ?)"
+  ).run(threadTs, channelId, userId, sqlTimestamp(now));
 }
 
 export function getTotalPosts(threadTs: string, channelId: string, userId: string): number {
@@ -78,19 +95,24 @@ export function getTotalPosts(threadTs: string, channelId: string, userId: strin
   return row.count;
 }
 
-// Start of the server's local day, formatted like SQLite's UTC datetime('now').
-function startOfLocalDayUtc(): string {
-  const start = new Date();
-  start.setHours(0, 0, 0, 0);
-  return start.toISOString().slice(0, 19).replace("T", " ");
+// SQLite's original datetime('now') values have no fractional seconds. Canonicalize
+// exact seconds to that same format so indexed text comparisons work across versions.
+function sqlTimestamp(date: Date): string {
+  return date.toISOString().replace("T", " ").replace(/(?:\.000)?Z$/, "");
 }
 
-export function getPostsToday(threadTs: string, channelId: string, userId: string): number {
+export function getPostsInWindow(
+  threadTs: string, channelId: string, userId: string, policy: ReplyPolicy, now = new Date()
+): number {
+  const start = new Date(now);
+  const daily = policy.windowMinutes === null;
+  if (policy.windowMinutes === null) start.setHours(0, 0, 0, 0);
+  else start.setTime(now.getTime() - policy.windowMinutes * 60_000);
   const row = db.prepare(
-    `SELECT COUNT(*) as count FROM posts
+    `SELECT COUNT(*) AS count FROM posts
      WHERE thread_ts = ? AND channel_id = ? AND user_id = ?
-     AND posted_at >= ?`
-  ).get(threadTs, channelId, userId, startOfLocalDayUtc()) as { count: number };
+     AND posted_at ${daily ? ">=" : ">"} ? AND posted_at <= ?`
+  ).get(threadTs, channelId, userId, sqlTimestamp(start), sqlTimestamp(now)) as { count: number };
   return row.count;
 }
 

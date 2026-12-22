@@ -5,7 +5,8 @@
   "private": true,
   "scripts": {
     "start": "npx tsx src/app.ts",
-    "build": "tsc"
+    "build": "tsc",
+    "test": "node --import tsx --test \"tests/*.test.*\""
   },
   "devDependencies": {
     "@types/better-sqlite3": "^9.6.0",
