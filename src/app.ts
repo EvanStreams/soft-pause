@@ -1,15 +1,17 @@
 import "dotenv/config";
-import { App, SocketModeReceiver } from "@slack/bolt";
+import { App, SocketModeReceiver, type BlockAction, type StaticSelectAction } from "@slack/bolt";
 import { WebClient } from "@slack/web-api";
 import {
   trackThread,
-  isTrackedThread,
+  getThreadPolicy,
   claimMessage,
   recordPost,
   getTotalPosts,
-  getPostsToday,
+  getPostsInWindow,
   hasPostedBefore,
 } from "./db.js";
+import { buildComposeView, COMPOSE_MODE_ACTION_ID, hasCustomInputs, isCustomMode, parseComposePolicy } from "./compose.js";
+import { describePolicy, limitReason } from "./thread-rules.js";
 
 const REQUIRED_ENV = [
   "SLACK_APP_TOKEN",
@@ -28,15 +30,6 @@ process.on("uncaughtException", (err) => {
   console.error("Uncaught exception:", err);
   process.exit(1);
 });
-
-const DAILY_LIMIT = 2;
-const TOTAL_LIMIT = 3;
-
-const THREAD_MESSAGE =
-  "This thread limits each person to 2 replies per day and 3 replies total. Make it count.";
-
-const FIRST_POST_MESSAGE =
-  "Remember, you get 2 replies per day and 3 total. Messages over the limit will disappear.";
 
 // Message subtypes that carry user-authored replies and must be counted.
 const COUNTED_SUBTYPES = new Set(["thread_broadcast", "file_share", "me_message"]);
@@ -92,33 +85,47 @@ app.command("/softpause", async ({ ack, body, client }) => {
 
   await client.views.open({
     trigger_id: body.trigger_id,
-    view: {
-      type: "modal",
-      callback_id: "soft_pause_compose",
-      private_metadata: body.channel_id,
-      title: { type: "plain_text", text: "Soft Pause" },
-      submit: { type: "plain_text", text: "Post" },
-      blocks: [
-        {
-          type: "input",
-          block_id: "message_block",
-          element: {
-            type: "rich_text_input",
-            action_id: "message_input",
-          },
-          label: { type: "plain_text", text: " " },
-        },
-      ],
+    view: buildComposeView(body.channel_id),
+  });
+});
+
+app.action<BlockAction<StaticSelectAction>>(COMPOSE_MODE_ACTION_ID, async ({ ack, body, action, client }) => {
+  await ack();
+  const view = body.view;
+  if (!view || view.callback_id !== "soft_pause_compose") return;
+
+  const values = {
+    ...view.state.values,
+    [action.block_id]: {
+      ...view.state.values[action.block_id],
+      [action.action_id]: { selected_option: action.selected_option },
     },
+  };
+  if (isCustomMode(values) === hasCustomInputs(view.blocks)) return;
+  await client.views.update({
+    view_id: view.id,
+    hash: view.hash,
+    view: buildComposeView(view.private_metadata, values),
   });
 });
 
 app.view("soft_pause_compose", async ({ ack, body, view, client }) => {
-  const richText = view.state.values.message_block.message_input.rich_text_value;
-  if (!richText?.elements?.length) {
+  const values = view.state.values;
+  // If Slack dropped a stale modal refresh, show the fields rather than
+  // attempting to attach validation errors to blocks that aren't present.
+  if (isCustomMode(values) && !hasCustomInputs(view.blocks)) {
+    await ack({ response_action: "update", view: buildComposeView(view.private_metadata, values) });
+    return;
+  }
+  const richText = values.message_block?.message_input?.rich_text_value;
+  const parsed = parseComposePolicy(values);
+  if (!richText?.elements?.length || "errors" in parsed) {
     await ack({
       response_action: "errors",
-      errors: { message_block: "Write something before posting." },
+      errors: {
+        ...(!richText?.elements?.length ? { message_block: "Write something before posting." } : {}),
+        ...("errors" in parsed ? parsed.errors : {}),
+      },
     });
     return;
   }
@@ -161,13 +168,13 @@ app.view("soft_pause_compose", async ({ ack, body, view, client }) => {
 
   const threadTs = result.ts!;
 
-  trackThread(threadTs, channelId, userId);
+  trackThread(threadTs, channelId, userId, parsed.policy);
 
   try {
     await client.chat.postMessage({
       channel: channelId,
       thread_ts: threadTs,
-      text: THREAD_MESSAGE,
+      text: `This thread allows ${describePolicy(parsed.policy)}. Make it count.`,
     });
   } catch (e: any) {
     console.error(`Failed to post rules in ${channelId}:`, e?.data?.error ?? e);
@@ -181,7 +188,8 @@ app.event("message", async ({ event, client }) => {
   if (!msg.thread_ts || !msg.ts) return;
   // Skip this app's own posts (the rules notice); other bots are limited like users.
   if (msg.bot_id && msg.bot_id === ownBotId) return;
-  if (!isTrackedThread(msg.thread_ts, msg.channel)) return;
+  const policy = getThreadPolicy(msg.thread_ts, msg.channel);
+  if (!policy) return;
   if (!claimMessage(msg.channel, msg.ts)) return;
 
   const threadTs = msg.thread_ts;
@@ -191,17 +199,15 @@ app.event("message", async ({ event, client }) => {
   if (!userId && !msg.bot_id) return;
 
   const isFirstPost = !hasPostedBefore(threadTs, channelId, limitedId);
-  const totalPosts = getTotalPosts(threadTs, channelId, limitedId);
-  const postsToday = getPostsToday(threadTs, channelId, limitedId);
+  const now = new Date();
+  const totalPosts = policy.totalLimit === null ? 0 : getTotalPosts(threadTs, channelId, limitedId);
+  const windowPosts = getPostsInWindow(threadTs, channelId, limitedId, policy, now);
+  const reason = limitReason(policy, windowPosts, totalPosts);
 
-  if (totalPosts >= TOTAL_LIMIT || postsToday >= DAILY_LIMIT) {
+  if (reason) {
     const removed = await removeMessage(msg);
     if (!userId) return;
 
-    const reason =
-      totalPosts >= TOTAL_LIMIT
-        ? `you've used all ${TOTAL_LIMIT} of your replies in this thread.`
-        : `you've used your ${DAILY_LIMIT} replies for today in this thread. Come back tomorrow!`;
     await client.chat.postEphemeral({
       channel: channelId,
       thread_ts: threadTs,
@@ -213,14 +219,14 @@ app.event("message", async ({ event, client }) => {
     return;
   }
 
-  recordPost(threadTs, channelId, limitedId);
+  recordPost(threadTs, channelId, limitedId, now);
 
   if (isFirstPost && userId) {
     await client.chat.postEphemeral({
       channel: channelId,
       thread_ts: threadTs,
       user: userId,
-      text: FIRST_POST_MESSAGE,
+      text: `This thread allows ${describePolicy(policy)}. Messages over the limit may be removed.`,
     });
   }
 });
