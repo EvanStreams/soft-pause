@@ -38,8 +38,14 @@ const THREAD_MESSAGE =
 const FIRST_POST_MESSAGE =
   "Remember, you get 2 replies per day and 3 total. Messages over the limit will disappear.";
 
-// Message subtypes that carry user-authored replies and must be counted.
-const COUNTED_SUBTYPES = new Set(["thread_broadcast", "file_share", "me_message"]);
+// Message subtypes that carry authored replies and must be counted. Streamed
+// messages (chat.startStream, including plan and task blocks) arrive as bot_message.
+const COUNTED_SUBTYPES = new Set([
+  "thread_broadcast",
+  "file_share",
+  "me_message",
+  "bot_message",
+]);
 
 const receiver = new SocketModeReceiver({
   appToken: process.env.SLACK_APP_TOKEN!,
@@ -175,10 +181,16 @@ app.view("soft_pause_compose", async ({ ack, body, view, client }) => {
 });
 
 app.event("message", async ({ event, client }) => {
-  const msg = event as any;
+  let msg = event as any;
+
+  // A streamed message may first reach us as an update rather than a new
+  // message; count it here too. claimMessage keeps it from counting twice.
+  if (msg.subtype === "message_changed" && msg.message?.streaming_state) {
+    msg = { ...msg.message, channel: msg.channel };
+  }
 
   if (msg.subtype && !COUNTED_SUBTYPES.has(msg.subtype)) return;
-  if (!msg.thread_ts || !msg.ts) return;
+  if (!msg.thread_ts || !msg.ts || msg.ts === msg.thread_ts) return;
   // Skip this app's own posts (the rules notice); other bots are limited like users.
   if (msg.bot_id && msg.bot_id === ownBotId) return;
   if (!isTrackedThread(msg.thread_ts, msg.channel)) return;
